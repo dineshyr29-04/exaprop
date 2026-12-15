@@ -45,7 +45,15 @@
 //! # Ok::<(), core_engine::fault::FaultConfigError>(())
 //! ```
 
-use std::{fmt, num::NonZeroU32, num::NonZeroU64, time::Duration};
+use std::{
+    fmt,
+    num::{NonZeroU32, NonZeroU64},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use hyper::{Method, StatusCode};
 
@@ -350,6 +358,147 @@ impl FaultPolicy {
             rule_id: rule.id,
             effect: rule.effect,
         })
+    }
+}
+
+/// Snapshot of runtime fault-execution accounting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FaultStatsSnapshot {
+    pub matched: u64,
+    pub planned: u64,
+    pub applied_delay: u64,
+    pub cancelled_delay: u64,
+    pub applied_http_error: u64,
+    pub ordinal_exhausted: u64,
+    pub counters_saturated: bool,
+}
+
+#[derive(Debug)]
+struct FaultRuntimeInner {
+    policy: FaultPolicy,
+    // 0 is the sentinel for ordinal exhaustion after u64::MAX has been issued once.
+    next_ordinal: AtomicU64,
+    matched: AtomicU64,
+    planned: AtomicU64,
+    applied_delay: AtomicU64,
+    cancelled_delay: AtomicU64,
+    applied_http_error: AtomicU64,
+    ordinal_exhausted: AtomicU64,
+    counters_saturated: AtomicBool,
+}
+
+/// Thread-safe, cloneable runtime executor for a [`FaultPolicy`].
+///
+/// All clones share a single monotonic ordinal allocator and accounting counters,
+/// ensuring concurrent connections never restart budgets or reuse ordinals.
+#[derive(Debug, Clone)]
+pub struct FaultExecutor {
+    inner: Arc<FaultRuntimeInner>,
+}
+
+impl Default for FaultExecutor {
+    fn default() -> Self {
+        Self::new(FaultPolicy::default())
+    }
+}
+
+impl FaultExecutor {
+    /// Construct a new executor with a shared ordinal allocator starting at 1.
+    pub fn new(policy: FaultPolicy) -> Self {
+        Self::with_initial_ordinal(policy, 1)
+    }
+
+    fn with_initial_ordinal(policy: FaultPolicy, initial_ordinal: u64) -> Self {
+        Self {
+            inner: Arc::new(FaultRuntimeInner {
+                policy,
+                next_ordinal: AtomicU64::new(initial_ordinal),
+                matched: AtomicU64::new(0),
+                planned: AtomicU64::new(0),
+                applied_delay: AtomicU64::new(0),
+                cancelled_delay: AtomicU64::new(0),
+                applied_http_error: AtomicU64::new(0),
+                ordinal_exhausted: AtomicU64::new(0),
+                counters_saturated: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    /// Returns `true` if a fault rule is configured.
+    pub fn is_enabled(&self) -> bool {
+        self.inner.policy.rule().is_some()
+    }
+
+    fn inc(&self, counter: &AtomicU64) {
+        let mut cur = counter.load(Ordering::Relaxed);
+        loop {
+            if cur == u64::MAX {
+                self.inner.counters_saturated.store(true, Ordering::Relaxed);
+                break;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Evaluate an eligible request against the policy and allocate a unique
+    /// matching ordinal if it matches the selector.
+    pub fn plan_next(&self, method: &Method, raw_path: &str) -> Option<FaultPlan> {
+        let rule = self.inner.policy.rule()?;
+        if !rule.matches(method, raw_path) {
+            return None;
+        }
+        self.inc(&self.inner.matched);
+
+        let mut cur = self.inner.next_ordinal.load(Ordering::Relaxed);
+        let ordinal = loop {
+            if cur == 0 {
+                self.inc(&self.inner.ordinal_exhausted);
+                self.inner.counters_saturated.store(true, Ordering::Relaxed);
+                return None;
+            }
+            let next = if cur == u64::MAX { 0 } else { cur + 1 };
+            match self.inner.next_ordinal.compare_exchange_weak(
+                cur,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break NonZeroU64::new(cur)?,
+                Err(actual) => cur = actual,
+            }
+        };
+
+        let plan = self.inner.policy.plan(method, raw_path, ordinal)?;
+        self.inc(&self.inner.planned);
+        Some(plan)
+    }
+
+    pub fn record_applied_delay(&self) {
+        self.inc(&self.inner.applied_delay);
+    }
+
+    pub fn record_cancelled_delay(&self) {
+        self.inc(&self.inner.cancelled_delay);
+    }
+
+    pub fn record_applied_http_error(&self) {
+        self.inc(&self.inner.applied_http_error);
+    }
+
+    pub fn stats(&self) -> FaultStatsSnapshot {
+        FaultStatsSnapshot {
+            matched: self.inner.matched.load(Ordering::Relaxed),
+            planned: self.inner.planned.load(Ordering::Relaxed),
+            applied_delay: self.inner.applied_delay.load(Ordering::Relaxed),
+            cancelled_delay: self.inner.cancelled_delay.load(Ordering::Relaxed),
+            applied_http_error: self.inner.applied_http_error.load(Ordering::Relaxed),
+            ordinal_exhausted: self.inner.ordinal_exhausted.load(Ordering::Relaxed),
+            counters_saturated: self.inner.counters_saturated.load(Ordering::Relaxed),
+        }
     }
 }
 
@@ -671,5 +820,60 @@ mod tests {
                 .collect();
             assert_eq!(selected, [(2, 7), (4, 7), (6, 7)]);
         });
+    }
+
+    #[test]
+    fn executor_shares_ordinal_budget_across_clones_and_stops_on_exhaustion() {
+        let policy = FaultPolicy::enabled(FaultRule::new(
+            NonZeroU32::new(1).unwrap(),
+            FaultSelector::new(Method::GET, "/orders").unwrap(),
+            FaultEffect::http_error(503).unwrap(),
+            FaultSchedule::new(1, 2).unwrap(),
+        ));
+        let exec = FaultExecutor::new(policy);
+        let clone = exec.clone();
+
+        assert_eq!(
+            exec.plan_next(&Method::GET, "/orders")
+                .unwrap()
+                .effect()
+                .status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(
+            clone
+                .plan_next(&Method::GET, "/orders")
+                .unwrap()
+                .effect()
+                .status(),
+            Some(StatusCode::SERVICE_UNAVAILABLE)
+        );
+        // Budget of 2 exhausted across shared clones
+        assert!(exec.plan_next(&Method::GET, "/orders").is_none());
+        // Non-matching path does not consume matched budget
+        assert!(exec.plan_next(&Method::GET, "/health").is_none());
+
+        let snap = exec.stats();
+        assert_eq!(snap.matched, 3);
+        assert_eq!(snap.planned, 2);
+
+        // Ordinal exhaustion at u64::MAX must never wrap to 1
+        let exhaust_policy = FaultPolicy::enabled(FaultRule::new(
+            NonZeroU32::new(2).unwrap(),
+            FaultSelector::new(Method::GET, "/edge").unwrap(),
+            FaultEffect::delay_ms(10).unwrap(),
+            FaultSchedule::new(1, 10).unwrap(),
+        ));
+        let exhaust = FaultExecutor::with_initial_ordinal(exhaust_policy, u64::MAX);
+        // u64::MAX is allocated once (outside max_faults=10 budget, so not planned)
+        assert!(exhaust.plan_next(&Method::GET, "/edge").is_none());
+        assert_eq!(exhaust.stats().ordinal_exhausted, 0);
+        // Subsequent call stops cleanly at sentinel 0 without wrapping to 1
+        assert!(exhaust.plan_next(&Method::GET, "/edge").is_none());
+        let esnap = exhaust.stats();
+        assert_eq!(esnap.matched, 2);
+        assert_eq!(esnap.planned, 0);
+        assert_eq!(esnap.ordinal_exhausted, 1);
+        assert!(esnap.counters_saturated);
     }
 }

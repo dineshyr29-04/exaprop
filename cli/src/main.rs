@@ -13,7 +13,11 @@ use std::{
 use clap::{Parser, Subcommand};
 use tokio::sync::{mpsc, oneshot};
 
-use core_engine::detection::{DetectionConfig, Detector};
+use core_engine::{
+    detection::{DetectionConfig, Detector},
+    fault::{FaultEffect, FaultExecutor, FaultPolicy, FaultRule, FaultSchedule, FaultSelector},
+    Method,
+};
 use reporting::{CompletionState, DetectionStats, TelemetryPipeline};
 
 const OBSERVATION_CAPACITY: usize = 1024;
@@ -95,6 +99,30 @@ enum Command {
         /// Duration threshold in milliseconds (requires --detect; default 1000).
         #[arg(long, requires = "detect", value_parser = clap::value_parser!(u64).range(1..=3_600_000))]
         latency_threshold_ms: Option<u64>,
+
+        /// Exact HTTP method for controlled fault injection (e.g. GET).
+        #[arg(long)]
+        fault_method: Option<String>,
+
+        /// Exact encoded raw path for controlled fault injection (e.g. /orders).
+        #[arg(long)]
+        fault_path: Option<String>,
+
+        /// Inject a bounded delay in milliseconds (1..=5000).
+        #[arg(long, conflicts_with = "fault_status", value_parser = clap::value_parser!(u64).range(1..=5000))]
+        fault_delay_ms: Option<u64>,
+
+        /// Inject a synthetic HTTP 5xx error status (500..=599).
+        #[arg(long, conflicts_with = "fault_delay_ms", value_parser = clap::value_parser!(u16).range(500..=599))]
+        fault_status: Option<u16>,
+
+        /// Inject on every Nth matching request (1..=1000000; default 1).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+        fault_every: Option<u32>,
+
+        /// Maximum number of injected faults for this run (1..=1000000; default 100).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1_000_000))]
+        fault_max: Option<u32>,
     },
 }
 
@@ -121,6 +149,12 @@ async fn main() -> std::process::ExitCode {
         detect,
         latency_threshold_ms,
         ref name,
+        ref fault_method,
+        ref fault_path,
+        fault_delay_ms,
+        fault_status,
+        fault_every,
+        fault_max,
         ..
     } = args.command;
     let config = match validate_attach_args(detect, latency_threshold_ms, name) {
@@ -131,7 +165,22 @@ async fn main() -> std::process::ExitCode {
             return std::process::ExitCode::from(2);
         }
     };
-    let result = run(args.command, config).await;
+    let fault_policy = match validate_fault_args(
+        fault_method.as_deref(),
+        fault_path.as_deref(),
+        fault_delay_ms,
+        fault_status,
+        fault_every,
+        fault_max,
+    ) {
+        Ok(policy) => policy,
+        Err(error) => {
+            emit_cli_error(error);
+            let _ = core_engine::diagnostics::finish(DIAGNOSTIC_SHUTDOWN_TIMEOUT).await;
+            return std::process::ExitCode::from(2);
+        }
+    };
+    let result = run(args.command, config, fault_policy).await;
     if let Err(error) = &result {
         let (escaped, _) = reporting::escape_and_bound(&error.to_string(), 900);
         core_engine::diagnostic!("Error: {escaped}");
@@ -194,9 +243,57 @@ fn validate_attach_args(
         .map_err(|_| "--latency-threshold-ms must be an integer from 1 to 3600000")
 }
 
+fn validate_fault_args(
+    method: Option<&str>,
+    path: Option<&str>,
+    delay_ms: Option<u64>,
+    status: Option<u16>,
+    every: Option<u32>,
+    max: Option<u32>,
+) -> Result<FaultPolicy, &'static str> {
+    let any_fault_flag = method.is_some()
+        || path.is_some()
+        || delay_ms.is_some()
+        || status.is_some()
+        || every.is_some()
+        || max.is_some();
+    if !any_fault_flag {
+        return Ok(FaultPolicy::default());
+    }
+    let (Some(method_str), Some(path_str)) = (method, path) else {
+        return Err("fault injection requires both --fault-method and --fault-path");
+    };
+    let method = Method::from_bytes(method_str.as_bytes())
+        .map_err(|_| "fault method must be a valid HTTP method token of at most 32 bytes")?;
+    let selector = FaultSelector::new(method, path_str)
+        .map_err(|_| "fault selector must have a valid method (<=32 bytes) and raw path starting with '/' (<=256 bytes, no query)")?;
+    let effect =
+        match (delay_ms, status) {
+            (Some(ms), None) => FaultEffect::delay_ms(ms)
+                .map_err(|_| "fault delay must be 1..=5000 milliseconds")?,
+            (None, Some(code)) => FaultEffect::http_error(code)
+                .map_err(|_| "synthetic fault status must be 500..=599")?,
+            _ => {
+                return Err(
+                    "fault injection requires exactly one of --fault-delay-ms or --fault-status",
+                )
+            }
+        };
+    let schedule = FaultSchedule::new(every.unwrap_or(1), max.unwrap_or(100))
+        .map_err(|_| "fault schedule interval and max must each be 1..=1000000")?;
+    let rule = FaultRule::new(
+        std::num::NonZeroU32::new(1).expect("nonzero rule id"),
+        selector,
+        effect,
+        schedule,
+    );
+    Ok(FaultPolicy::enabled(rule))
+}
+
 async fn run(
     command: Command,
     config: Option<DetectionConfig>,
+    fault_policy: FaultPolicy,
 ) -> Result<(), Box<dyn std::error::Error>> {
     match command {
         Command::Attach {
@@ -208,8 +305,9 @@ async fn run(
             if !listen.ip().is_loopback() {
                 core_engine::diagnostic!("Warning: non-loopback listener exposes plain HTTP; ExaProp adds no TLS, authentication, or access control");
             }
+            let fault_executor = FaultExecutor::new(fault_policy);
             if let Some(config) = config {
-                return run_detection(listen, target, name, config).await;
+                return run_detection(listen, target, name, config, fault_executor).await;
             }
             let (tx, rx) = mpsc::channel(OBSERVATION_CAPACITY);
             let (done_tx, done_rx) = oneshot::channel();
@@ -227,12 +325,13 @@ async fn run(
                     let _ = done_tx.send(result);
                 })?;
 
-            let result = core_engine::proxy::run_with_observer_and_stats(
+            let result = core_engine::proxy::run_with_observer_stats_and_faults(
                 listen,
                 target,
                 name,
                 Some(tx),
                 stats.clone(),
+                fault_executor.clone(),
             )
             .await;
             let output_result = match tokio::time::timeout(OUTPUT_SHUTDOWN_TIMEOUT, done_rx).await {
@@ -254,6 +353,7 @@ async fn run(
                 stats.snapshot().enqueued.saturating_sub(written),
                 output_result.is_ok()
             );
+            emit_fault_stats(&fault_executor)?;
             result?;
             output_result?;
         }
@@ -262,11 +362,22 @@ async fn run(
     Ok(())
 }
 
+fn emit_fault_stats(fault_executor: &FaultExecutor) -> io::Result<()> {
+    if !fault_executor.is_enabled() {
+        return Ok(());
+    }
+    let line = reporting::format_fault_stats_diagnostic(&fault_executor.stats())
+        .map_err(|_| io::Error::other("fault summary exceeded byte budget"))?;
+    core_engine::diagnostic!("{line}");
+    Ok(())
+}
+
 async fn run_detection(
     listen: SocketAddr,
     target: SocketAddr,
     name: String,
     config: DetectionConfig,
+    fault_executor: FaultExecutor,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let input = core_engine::ObservationStats::default();
     let stats = DetectionStats::new_shared();
@@ -279,12 +390,13 @@ async fn run_detection(
     )?;
     // Move the only external sender into the proxy. Its handlers release their
     // clones before this future completes, including after a listener bind error.
-    let proxy_result = core_engine::proxy::run_with_observer_and_stats(
+    let proxy_result = core_engine::proxy::run_with_observer_stats_and_faults(
         listen,
         target,
         name,
         Some(tx),
         input.clone(),
+        fault_executor.clone(),
     )
     .await;
     let output_result = finish_detection(
@@ -294,6 +406,7 @@ async fn run_detection(
         reporting::TELEMETRY_SHUTDOWN_TIMEOUT,
     )
     .await;
+    emit_fault_stats(&fault_executor)?;
     // Complete teardown and summaries even when proxy startup or shutdown failed.
     proxy_result?;
     output_result?;
@@ -598,5 +711,65 @@ mod tests {
                 .kind(),
             io::ErrorKind::BrokenPipe
         );
+    }
+
+    #[test]
+    fn fault_flags_validate_selectors_effects_schedules_and_conflicts() {
+        assert!(validate_fault_args(None, None, None, None, None, None)
+            .unwrap()
+            .rule()
+            .is_none());
+
+        let policy = validate_fault_args(
+            Some("GET"),
+            Some("/orders"),
+            None,
+            Some(503),
+            Some(2),
+            Some(5),
+        )
+        .unwrap();
+        let rule = policy.rule().unwrap();
+        assert_eq!(
+            rule.effect().status(),
+            Some(core_engine::StatusCode::SERVICE_UNAVAILABLE)
+        );
+        assert_eq!(rule.schedule().every_nth(), 2);
+        assert_eq!(rule.schedule().max_faults(), 5);
+
+        // Missing path or effect
+        assert!(validate_fault_args(Some("GET"), None, Some(10), None, None, None).is_err());
+        assert!(validate_fault_args(Some("GET"), Some("/orders"), None, None, None, None).is_err());
+        // Both delay and status
+        assert!(validate_fault_args(
+            Some("GET"),
+            Some("/orders"),
+            Some(10),
+            Some(500),
+            None,
+            None
+        )
+        .is_err());
+        // Invalid path with query
+        assert!(
+            validate_fault_args(Some("GET"), Some("/orders?a=1"), Some(10), None, None, None)
+                .is_err()
+        );
+        // Clap conflict and range checks
+        assert!(Args::try_parse_from([
+            "exaprop",
+            "attach",
+            "--fault-method",
+            "GET",
+            "--fault-path",
+            "/orders",
+            "--fault-delay-ms",
+            "10",
+            "--fault-status",
+            "500",
+        ])
+        .is_err());
+        assert!(Args::try_parse_from(["exaprop", "attach", "--fault-delay-ms", "5001",]).is_err());
+        assert!(Args::try_parse_from(["exaprop", "attach", "--fault-status", "499",]).is_err());
     }
 }
