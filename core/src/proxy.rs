@@ -35,7 +35,10 @@ use tokio::{
     time::timeout,
 };
 
-use crate::observation::{Observation, ObservationStats, RequestOutcome};
+use crate::{
+    fault::{FaultExecutor, FaultKind},
+    observation::{Observation, ObservationStats, RequestOutcome},
+};
 
 /// Largest request or response body accepted by the proxy.
 pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -108,6 +111,26 @@ pub async fn run_with_observer_and_stats(
     observer: Option<Sender<Observation>>,
     stats: ObservationStats,
 ) -> std::io::Result<()> {
+    run_with_observer_stats_and_faults(
+        listen_addr,
+        backend_addr,
+        service_name,
+        observer,
+        stats,
+        FaultExecutor::default(),
+    )
+    .await
+}
+
+/// Run with a caller-owned stats handle and an explicit controlled fault executor.
+pub async fn run_with_observer_stats_and_faults(
+    listen_addr: SocketAddr,
+    backend_addr: SocketAddr,
+    service_name: String,
+    observer: Option<Sender<Observation>>,
+    stats: ObservationStats,
+    fault_executor: FaultExecutor,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(listen_addr).await?;
     let actual_addr = listener.local_addr()?;
     let client = build_client();
@@ -123,6 +146,7 @@ pub async fn run_with_observer_and_stats(
         client,
         service_name,
         observer.map(|sender| Observer { sender, stats }),
+        fault_executor,
         shutdown_signal(),
     )
     .await;
@@ -180,6 +204,7 @@ async fn run_listener<F>(
     client: ProxyClient,
     service_name: Arc<str>,
     observer: Option<Observer>,
+    fault_executor: FaultExecutor,
     shutdown: F,
 ) where
     F: Future<Output = ()> + Send,
@@ -190,18 +215,21 @@ async fn run_listener<F>(
         client,
         service_name,
         observer,
+        fault_executor,
         IO_TIMEOUT,
         shutdown,
     )
     .await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_listener_with_timeout<F>(
     listener: TcpListener,
     backend_addr: SocketAddr,
     client: ProxyClient,
     service_name: Arc<str>,
     observer: Option<Observer>,
+    fault_executor: FaultExecutor,
     io_timeout: Duration,
     shutdown: F,
 ) where
@@ -239,6 +267,7 @@ async fn run_listener_with_timeout<F>(
                 let client = client.clone();
                 let service_name = service_name.clone();
                 let observer = observer.clone();
+                let fault_executor = fault_executor.clone();
                 connections.spawn(async move {
                     let _permit = permit;
                     if let Err(error) = serve_connection(
@@ -247,6 +276,7 @@ async fn run_listener_with_timeout<F>(
                         client,
                         service_name,
                         observer,
+                        fault_executor,
                         io_timeout,
                     )
                     .await
@@ -289,12 +319,14 @@ async fn serve_connection(
     client: ProxyClient,
     service_name: Arc<str>,
     observer: Option<Observer>,
+    fault_executor: FaultExecutor,
     io_timeout: Duration,
 ) -> Result<(), hyper::Error> {
     let service = service_fn(move |request| {
         let client = client.clone();
         let service_name = service_name.clone();
         let observer = observer.clone();
+        let fault_executor = fault_executor.clone();
         async move {
             Ok::<_, Infallible>(
                 handle_request(
@@ -303,6 +335,7 @@ async fn serve_connection(
                     client,
                     service_name,
                     observer,
+                    fault_executor,
                     io_timeout,
                 )
                 .await,
@@ -323,6 +356,7 @@ async fn handle_request(
     client: ProxyClient,
     service_name: Arc<str>,
     observer: Option<Observer>,
+    fault_executor: FaultExecutor,
     io_timeout: Duration,
 ) -> Response<Full<Bytes>> {
     let start_instant = Instant::now();
@@ -463,6 +497,46 @@ async fn handle_request(
     }
 
     append_via(&mut headers, version);
+
+    if fault_executor.is_enabled() {
+        let raw_path = raw_path_and_query.split('?').next().unwrap_or("/");
+        if let Some(plan) = fault_executor.plan_next(&method, raw_path) {
+            match plan.effect().kind() {
+                FaultKind::Delay => {
+                    if let Some(delay) = plan.effect().delay() {
+                        struct DelayCancelGuard<'a> {
+                            executor: &'a FaultExecutor,
+                            completed: bool,
+                        }
+                        impl Drop for DelayCancelGuard<'_> {
+                            fn drop(&mut self) {
+                                if !self.completed {
+                                    self.executor.record_cancelled_delay();
+                                }
+                            }
+                        }
+                        let mut guard = DelayCancelGuard {
+                            executor: &fault_executor,
+                            completed: false,
+                        };
+                        tokio::time::sleep(delay).await;
+                        guard.completed = true;
+                        fault_executor.record_applied_delay();
+                    }
+                }
+                FaultKind::HttpError => {
+                    if let Some(status) = plan.effect().status() {
+                        fault_executor.record_applied_http_error();
+                        return emit(
+                            status,
+                            RequestOutcome::InjectedFault,
+                            error_response(status, "Injected synthetic fault\n"),
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     // Keep the client's Host header when present. It is often used by the
     // backend for virtual-host routing, while the URI authority selects where
@@ -762,6 +836,7 @@ mod tests {
                     sender,
                     stats: ObservationStats::default(),
                 }),
+                FaultExecutor::default(),
                 io_timeout,
                 async {
                     let _ = shutdown_rx.await;
@@ -2131,5 +2206,158 @@ mod tests {
         assert_eq!(observation.outcome, RequestOutcome::Rejected);
         drop(stream);
         stop_server(proxy_stop, proxy_task).await;
+    }
+
+    #[tokio::test]
+    async fn fault_executor_injects_http_error_and_respects_schedule_and_provenance() {
+        use crate::fault::{FaultEffect, FaultPolicy, FaultRule, FaultSchedule, FaultSelector};
+        use std::num::NonZeroU32;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let backend_hits = Arc::new(AtomicUsize::new(0));
+        let hits = Arc::clone(&backend_hits);
+        let (backend, backend_stop, backend_task) = start_backend(move |_req| {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, Ordering::Relaxed);
+                Response::new(Full::new(Bytes::from_static(b"ok")))
+            }
+        })
+        .await;
+
+        let policy = FaultPolicy::enabled(FaultRule::new(
+            NonZeroU32::new(1).unwrap(),
+            FaultSelector::new(Method::GET, "/orders").unwrap(),
+            FaultEffect::http_error(503).unwrap(),
+            FaultSchedule::new(2, 1).unwrap(), // Only the 2nd matching request
+        ));
+        let executor = FaultExecutor::new(policy);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+        let task_exec = executor.clone();
+        let proxy_task = tokio::spawn(async move {
+            run_listener_with_timeout(
+                listener,
+                backend,
+                build_client(),
+                Arc::from("svc"),
+                Some(Observer {
+                    sender: tx,
+                    stats: ObservationStats::default(),
+                }),
+                task_exec,
+                IO_TIMEOUT,
+                async {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await;
+        });
+
+        let client = test_client();
+        // 1st /orders -> ordinal 1 -> forwarded to backend
+        let r1 = client
+            .request(request(
+                format!("http://{proxy}/orders?x=1"),
+                Method::GET,
+                b"",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        assert_eq!(
+            next_observation(&mut rx).await.outcome,
+            RequestOutcome::Success
+        );
+
+        // 2nd /orders -> ordinal 2 -> injected 503 without hitting backend
+        let r2 = client
+            .request(request(format!("http://{proxy}/orders"), Method::GET, b""))
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let obs2 = next_observation(&mut rx).await;
+        assert_eq!(obs2.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(obs2.outcome, RequestOutcome::InjectedFault);
+
+        // 3rd /orders -> ordinal 3 -> budget exhausted (max=1), forwarded to backend
+        let r3 = client
+            .request(request(format!("http://{proxy}/orders"), Method::GET, b""))
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::OK);
+        assert_eq!(
+            next_observation(&mut rx).await.outcome,
+            RequestOutcome::Success
+        );
+
+        assert_eq!(backend_hits.load(Ordering::Relaxed), 2);
+        let stats = executor.stats();
+        assert_eq!(stats.matched, 3);
+        assert_eq!(stats.planned, 1);
+        assert_eq!(stats.applied_http_error, 1);
+
+        stop_server(shutdown_tx, proxy_task).await;
+        stop_server(backend_stop, backend_task).await;
+    }
+
+    #[tokio::test]
+    async fn fault_executor_injects_bounded_delay_before_forwarding() {
+        use crate::fault::{FaultEffect, FaultPolicy, FaultRule, FaultSchedule, FaultSelector};
+        use std::num::NonZeroU32;
+
+        let (backend, backend_stop, backend_task) =
+            start_backend(|_req| async { Response::new(Full::new(Bytes::from_static(b"ok"))) })
+                .await;
+
+        let policy = FaultPolicy::enabled(FaultRule::new(
+            NonZeroU32::new(1).unwrap(),
+            FaultSelector::new(Method::GET, "/slow").unwrap(),
+            FaultEffect::delay_ms(60).unwrap(),
+            FaultSchedule::new(1, 5).unwrap(),
+        ));
+        let executor = FaultExecutor::new(policy);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let task_exec = executor.clone();
+        let proxy_task = tokio::spawn(async move {
+            run_listener_with_timeout(
+                listener,
+                backend,
+                build_client(),
+                Arc::from("svc"),
+                Some(Observer {
+                    sender: tx,
+                    stats: ObservationStats::default(),
+                }),
+                task_exec,
+                IO_TIMEOUT,
+                async {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await;
+        });
+
+        let resp = test_client()
+            .request(request(format!("http://{proxy}/slow"), Method::GET, b""))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let obs = next_observation(&mut rx).await;
+        assert_eq!(obs.outcome, RequestOutcome::Success);
+        assert!(obs.duration >= Duration::from_millis(55));
+        let stats = executor.stats();
+        assert_eq!(stats.applied_delay, 1);
+        assert_eq!(stats.cancelled_delay, 0);
+
+        stop_server(shutdown_tx, proxy_task).await;
+        stop_server(backend_stop, backend_task).await;
     }
 }

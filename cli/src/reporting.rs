@@ -14,6 +14,7 @@ use std::{
 
 use core_engine::{
     detection::{Anomaly, AnomalyKind, Detector, Severity, StatusOrigin},
+    fault::FaultStatsSnapshot,
     Method, Observation, RequestOutcome,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -334,6 +335,20 @@ pub fn format_anomaly_output_diagnostic(
     ))
 }
 
+/// Fixed scalar-only fault-execution summary; no newline, no selector or request data.
+pub fn format_fault_stats_diagnostic(s: &FaultStatsSnapshot) -> Result<String, RenderLimit> {
+    diagnostic_line(format_args!(
+        "fault_stats matched={} planned={} applied_delay={} cancelled_delay={} applied_http_error={} ordinal_exhausted={} saturated={}",
+        s.matched,
+        s.planned,
+        s.applied_delay,
+        s.cancelled_delay,
+        s.applied_http_error,
+        s.ordinal_exhausted,
+        s.counters_saturated,
+    ))
+}
+
 /// Format timestamp as signed Unix seconds with 9 decimal places (nanoseconds).
 pub fn format_timestamp(ts: SystemTime) -> String {
     match ts.duration_since(UNIX_EPOCH) {
@@ -364,6 +379,7 @@ pub fn outcome_token(outcome: RequestOutcome) -> &'static str {
         RequestOutcome::ClientTimeout => "ClientTimeout",
         RequestOutcome::ClientFailure => "ClientFailure",
         RequestOutcome::Rejected => "Rejected",
+        RequestOutcome::InjectedFault => "InjectedFault",
     }
 }
 
@@ -381,6 +397,7 @@ pub fn origin_token(origin: StatusOrigin) -> &'static str {
     match origin {
         StatusOrigin::BackendResponse => "backend",
         StatusOrigin::ProxyResponse => "proxy",
+        StatusOrigin::InjectedFault => "injected",
     }
 }
 
@@ -1106,6 +1123,20 @@ mod tests {
             CompletionState::from_result(&Err(io::ErrorKind::BrokenPipe.into())),
             CompletionState::Failed
         );
+
+        let fault = FaultStatsSnapshot {
+            matched: u64::MAX,
+            planned: u64::MAX,
+            applied_delay: u64::MAX,
+            cancelled_delay: u64::MAX,
+            applied_http_error: u64::MAX,
+            ordinal_exhausted: u64::MAX,
+            counters_saturated: true,
+        };
+        let fault_line = format_fault_stats_diagnostic(&fault).unwrap();
+        assert!(fault_line.len() < 1024);
+        assert!(!fault_line.contains('\n'));
+        assert!(fault_line.ends_with("saturated=true"));
     }
 
     #[test]

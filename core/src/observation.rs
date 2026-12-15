@@ -75,6 +75,8 @@ pub enum RequestOutcome {
     ClientTimeout,
     /// Request was rejected by the proxy due to protocol constraints or payload limits.
     Rejected,
+    /// Synthetic HTTP fault response injected by an enabled fault policy.
+    InjectedFault,
 }
 
 /// A structured, factual record of an observed HTTP request.

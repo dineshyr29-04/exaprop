@@ -192,6 +192,8 @@ pub enum StatusOrigin {
     BackendResponse,
     /// Any of the other M3 outcomes, describing a proxy-generated response.
     ProxyResponse,
+    /// [`RequestOutcome::InjectedFault`], describing a controlled synthetic fault.
+    InjectedFault,
 }
 
 /// One classification with all matching reasons and owned scalar evidence.
@@ -308,6 +310,7 @@ impl Detector {
         };
         let origin = match observation.outcome {
             RequestOutcome::Success => StatusOrigin::BackendResponse,
+            RequestOutcome::InjectedFault => StatusOrigin::InjectedFault,
             RequestOutcome::BackendFailure
             | RequestOutcome::BackendTimeout
             | RequestOutcome::ClientFailure
@@ -807,5 +810,24 @@ mod tests {
                 handle.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn injected_fault_provenance_is_distinguished_from_backend_and_proxy() {
+        let detector = Detector::new(DetectionConfig::default());
+        let anomaly = detector
+            .evaluate(&observation(
+                503,
+                RequestOutcome::InjectedFault,
+                Duration::from_millis(2),
+            ))
+            .unwrap();
+        assert_eq!(anomaly.origin(), StatusOrigin::InjectedFault);
+        assert_eq!(anomaly.outcome(), RequestOutcome::InjectedFault);
+        assert_eq!(anomaly.severity(), Severity::Error);
+        assert_eq!(
+            anomaly.matched_rules().iter().collect::<Vec<_>>(),
+            vec![AnomalyKind::HttpServerError]
+        );
     }
 }
